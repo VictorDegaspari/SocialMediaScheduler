@@ -6,7 +6,7 @@ import {command, detectCutSpeech, type Cue} from './cuts-media.js';
 import {validateVideo} from './media.js';
 
 export const maxDubSeconds = 300;
-export const dubVersion = 3;
+export const dubVersion = 4;
 export const dubVoices = [
   {id: 'pf_dora', label: 'Dora (feminina)'},
   {id: 'pm_alex', label: 'Alex (masculina)'},

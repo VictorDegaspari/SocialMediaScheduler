@@ -72,6 +72,43 @@ print(json.dumps([spoken_portuguese(text) for text in json.loads(sys.argv[1])]))
   assert.deepEqual(JSON.parse(stdout), cases.map(([, expected]) => expected));
 });
 
+test('dubbing tries shorter translations only when speech needs more time and details agree', async () => {
+  await exec(process.env.CUTS_PYTHON || 'python3', ['-B', '-c', `
+import runpy, sys
+sys.path.insert(0, "scripts")
+dub = runpy.run_path("scripts/dub-channel-video.py")
+primary = "Maria não terminou de fazer o trabalho em 20 segundos."
+shorter = "Maria não terminou o trabalho em 20 segundos."
+options = dub["translation_options"](
+    [primary, shorter, shorter.replace("Maria", "Ana"), shorter.replace("20", "30"),
+     shorter.replace("não ", ""), shorter.replace("terminou", "concluiu")],
+    [-0.4, -0.5, -0.5, -0.5, -0.5, -0.8],
+)
+assert options == [primary, shorter], options
+
+class Voice:
+    def __init__(self, alternative_samples):
+        self.calls = []
+        self.alternative_samples = alternative_samples
+
+    def create(self, text, profile, *, lang, speed=1):
+        self.calls.append((text, speed))
+        samples = 30 if "de fazer" in text else self.alternative_samples
+        return range(int(samples / speed)), 10
+
+fits = Voice(21)
+samples, rate = dub["fit_voice"](fits, options, 3, "pm_alex")
+assert (len(samples), rate, len(fits.calls)) == (30, 10, 1)
+samples, rate = dub["fit_voice"](fits, options, 2.4, "pm_alex")
+assert (len(samples), rate, fits.calls[-1][1]) == (21, 10, 1)
+
+slower = Voice(31)
+samples, rate = dub["fit_voice"](slower, options, 2.4, "pm_alex")
+assert (len(samples), rate) == (25, 10)
+assert "de fazer" in slower.calls[-1][0] and slower.calls[-1][1] == 1.18
+  `], {timeout: 15_000});
+});
+
 test('ranking uses the country endpoint, public limit and full TikTok video links', async () => {
   const urls: URL[] = [];
   const fakeFetch: typeof fetch = async input => {
@@ -177,9 +214,10 @@ test('persisted queue deduplicates a source and retakes interrupted work or impo
   assert.match(original.headers.get('content-disposition')!, /attachment/);
   assert.deepEqual(Buffer.from(await original.arrayBuffer()), bytes);
   const folder = join(dataDir, 'channel-videos', id);
+  const previousVersion = dubVersion - 1;
   await copyFile(source, join(folder, dubFilename(1)));
-  await copyFile(source, join(folder, dubFilename(2, 'pm_alex')));
-  await pool.query("UPDATE channel_videos SET status='dubbed',dub_version=2,dub_voice='pm_alex' WHERE id=$1", [id]);
+  await copyFile(source, join(folder, dubFilename(previousVersion, 'pm_alex')));
+  await pool.query("UPDATE channel_videos SET status='dubbed',dub_version=$2,dub_voice='pm_alex' WHERE id=$1", [id, previousVersion]);
   assert.equal((await submit('/' + id + '/dub', {voice: '../../outra'})).status, 400);
   const queued = await submit('/' + id + '/dub', {voice: 'pm_alex'});
   assert.equal(queued.status, 202);
@@ -188,7 +226,7 @@ test('persisted queue deduplicates a source and retakes interrupted work or impo
   await worker.processNext();
   ({items} = await (await fetch(base)).json());
   assert.equal(items[0].status, 'dub_failed');
-  assert.equal(items[0].dubVersion, 2);
+  assert.equal(items[0].dubVersion, previousVersion);
   assert.equal(items[0].dubVoice, 'pm_alex');
   assert.equal(items[0].requestedDubVoice, 'pm_alex');
   const previousDub = await fetch(base + '/' + id + '/media/pt-br');
