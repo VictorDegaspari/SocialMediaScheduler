@@ -173,6 +173,8 @@ test('persisted queue deduplicates a source and retakes interrupted work or impo
   await ffmpeg(['-f', 'lavfi', '-i', 'sine=frequency=880:duration=1.6', waveform]);
   const bytes = await readFile(source);
   let transcriptions = 0, syntheses = 0;
+  const dubbedSpeechInputs: string[] = [];
+  const dubbedSpeech = [{start: 1.5, end: 2.15, text: 'Olá, mundo.'}];
   const worker = new ChannelVideoWorker({
     download: async (url, output) => {
       if (url === tiktok) throw new AppError('SSSTik indisponível.', 502);
@@ -193,6 +195,11 @@ test('persisted queue deduplicates a source and retakes interrupted work or impo
         return [1.6];
       },
     }),
+    transcribeDub: async path => {
+      dubbedSpeechInputs.push(path);
+      if (dubbedSpeechInputs.length === 1) throw new AppError('Modelo de fala indisponível.', 502);
+      return dubbedSpeech;
+    },
   });
   const id = (await (await submit('', {url: tiktok})).json()).id;
   const duplicate = await submit('', {url: tiktok.replace('@example', '@renamed') + '?share=1', title: 'Vídeo salvo'});
@@ -218,6 +225,19 @@ test('persisted queue deduplicates a source and retakes interrupted work or impo
   await copyFile(source, join(folder, dubFilename(1)));
   await copyFile(source, join(folder, dubFilename(previousVersion, 'pm_alex')));
   await pool.query("UPDATE channel_videos SET status='dubbed',dub_version=$2,dub_voice='pm_alex' WHERE id=$1", [id, previousVersion]);
+  const transcript = base + '/' + id + '/transcript';
+  assert.equal((await fetch(transcript)).status, 404);
+  await worker.processNext();
+  ({items} = await (await fetch(base)).json());
+  assert.equal(items[0].status, 'dubbed');
+  assert.equal(items[0].transcriptStatus, 'failed');
+  assert.equal(items[0].transcriptError, 'Modelo de fala indisponível.');
+  assert.equal((await submit('/' + id + '/transcript/retry')).status, 202);
+  await pool.query("UPDATE channel_videos SET dub_transcript_status='processing' WHERE id=$1", [id]);
+  await Promise.all([worker.processNext(), worker.processNext()]);
+  assert.deepEqual(await (await fetch(transcript)).json(), {
+    language: 'pt-BR', sourceUrl: tiktok, title: 'Vídeo salvo', dubVersion: previousVersion, dubVoice: 'pm_alex', cues: dubbedSpeech,
+  });
   assert.equal((await submit('/' + id + '/dub', {voice: '../../outra'})).status, 400);
   const queued = await submit('/' + id + '/dub', {voice: 'pm_alex'});
   assert.equal(queued.status, 202);
@@ -241,6 +261,14 @@ test('persisted queue deduplicates a source and retakes interrupted work or impo
   assert.equal(items[0].dubVersion, dubVersion);
   assert.equal(items[0].dubVoice, 'pm_alex');
   assert.equal(items[0].requestedDubVoice, null);
+  assert.equal(items[0].transcriptStatus, 'queued');
+  assert.equal((await fetch(transcript)).status, 404);
+  assert.equal((await fetch(transcript + '?v=' + previousVersion + '&voice=pm_alex')).status, 200);
+  await worker.processNext();
+  const download = await fetch(transcript + '?download=1');
+  assert.match(download.headers.get('content-disposition')!, /transcricao\.json/);
+  assert.deepEqual((await download.json()).cues, dubbedSpeech);
+  assert.equal((await (await fetch(base)).json()).items[0].transcriptStatus, 'ready');
   assert.equal((await (await submit('/' + id + '/dub')).json()).status, 'dubbed');
   assert.deepEqual({transcriptions, syntheses}, {transcriptions: 1, syntheses: 2});
   const dubbed = join(folder, dubFilename(dubVersion, 'pm_alex'));
@@ -273,13 +301,23 @@ test('persisted queue deduplicates a source and retakes interrupted work or impo
   const library = await (await fetch(base)).json();
   assert.deepEqual(library.dubVoices.map((voice: {id: string}) => voice.id), ['pf_dora', 'pm_alex', 'pm_santa']);
   assert.equal(library.items[0].dubVoice, 'pm_santa');
+  await worker.processNext();
+  assert.equal((await (await fetch(transcript)).json()).dubVoice, 'pm_santa');
   const namedPreview = await fetch(base + '/' + id + '/media/pt-br?v=' + dubVersion + '&voice=pm_alex&download=1');
   assert.match(namedPreview.headers.get('content-disposition')!, /pt-br-pm_alex\.mp4/);
   assert.equal(namedPreview.status, 200);
   await namedPreview.arrayBuffer();
   await submit('/' + id + '/dub', {voice: 'pm_alex'});
   await worker.processNext();
-  assert.equal((await (await fetch(base)).json()).items[0].dubVoice, 'pm_alex');
+  const reselected = (await (await fetch(base)).json()).items[0];
+  assert.equal(reselected.dubVoice, 'pm_alex');
+  assert.equal(reselected.transcriptStatus, 'ready');
+  assert.deepEqual(dubbedSpeechInputs, [
+    join(folder, dubFilename(previousVersion, 'pm_alex')),
+    join(folder, dubFilename(previousVersion, 'pm_alex')),
+    dubbed,
+    join(folder, dubFilename(dubVersion, 'pm_santa')),
+  ]);
   assert.equal(syntheses, 3, 'a completed voice can be selected again without synthesizing it');
 
   const next = (await (await submit('', {url: tiktok.replace(/7$/, '8')})).json()).id;

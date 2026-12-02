@@ -1,11 +1,12 @@
 import {randomUUID} from 'node:crypto';
-import {mkdir, rename, rm, stat} from 'node:fs/promises';
+import {mkdir, rename, rm, stat, writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {Router} from 'express';
 import {z} from 'zod';
 import type {PoolClient} from 'pg';
 import {AppError, dataDir, logger} from './config.js';
 import {pool} from './db.js';
+import {transcribeDubbedSpeech, type Cue} from './cuts-media.js';
 import {validateVideo} from './media.js';
 import {cursorFields, keysetClause, pageLimit, paginateRows, parsePagination} from './pagination.js';
 import {resolveTikTokVideo, tiktokSourceKey, tiktokTrendQuery, tiktokTrends} from './channel-video-source.js';
@@ -14,12 +15,19 @@ import {defaultDubVoice, dubChannelVideo, dubFilename, dubVersion, dubVoices, ma
 
 export type ChannelVideoStatus = 'download_queued' | 'downloading' | 'download_failed' | 'ready' |
   'dub_queued' | 'dubbing' | 'dub_failed' | 'dubbed';
+type DubTranscriptStatus = 'queued' | 'processing' | 'ready' | 'failed';
 export type SavedChannelVideo = {
   id: string; url: string; title: string | null; status: ChannelVideoStatus;
   duration: number | null; error: string | null; dubVersion: number | null;
   dubVoice: DubVoice | null; requestedDubVoice: DubVoice | null;
+  transcriptStatus: DubTranscriptStatus | null; transcriptError: string | null;
 };
-const fields = 'id,url,title,status,duration,error,dub_version AS "dubVersion",dub_voice AS "dubVoice",requested_dub_voice AS "requestedDubVoice"';
+export type DubTranscript = {
+  language: 'pt-BR'; sourceUrl: string; title: string | null; dubVersion: number; dubVoice: DubVoice; cues: Cue[];
+};
+const fields = `id,url,title,status,duration,error,dub_version AS "dubVersion",dub_voice AS "dubVoice",
+  requested_dub_voice AS "requestedDubVoice",CASE WHEN dub_version IS NOT NULL
+    THEN COALESCE(dub_transcript_status,'queued') END AS "transcriptStatus",dub_transcript_error AS "transcriptError"`;
 const directory = (id: string) => join(dataDir, 'channel-videos', id);
 const apiPath = '/api/channel-videos';
 const idSchema = z.string().uuid();
@@ -29,11 +37,21 @@ const dubRequest = z.object({voice: voiceSchema.optional()}).strict();
 const dubMediaQuery = z.object({v: z.coerce.number().int().min(1).max(dubVersion).optional(), voice: voiceSchema.optional()});
 const missing = () => new AppError('Vídeo não encontrado.', 404);
 const hasFile = async (path: string) => (await stat(path).catch(() => null))?.isFile() ?? false;
+const dubTranscriptFilename = (version: number, voice: DubVoice) => dubFilename(version, voice).replace(/\.mp4$/, '.transcricao.json');
+function requestedDub(video: SavedChannelVideo, query: unknown) {
+  if (video.dubVersion === null) throw missing();
+  const selection = dubMediaQuery.parse(query);
+  return {
+    version: selection.v ?? video.dubVersion,
+    voice: selection.voice ?? (selection.v === undefined ? video.dubVoice : null) ?? defaultDubVoice,
+  };
+}
 
 const media: {
   download: (url: string, output: string) => Promise<Awaited<ReturnType<typeof validateVideo>> | void>;
   dub: typeof dubChannelVideo;
-} = {download: downloadChannelVideo, dub: dubChannelVideo};
+  transcribeDub: typeof transcribeDubbedSpeech;
+} = {download: downloadChannelVideo, dub: dubChannelVideo, transcribeDub: transcribeDubbedSpeech};
 
 async function saveDownload(job: SavedChannelVideo, operations: typeof media) {
   const folder = directory(job.id);
@@ -87,7 +105,17 @@ export class ChannelVideoWorker {
         WHERE status IN ('download_queued','downloading','dub_queued','dubbing')
         ORDER BY updated_at,id LIMIT 1
       `);
-      if (job) await this.processJob(db, job);
+      if (job) {
+        await this.processJob(db, job);
+        return;
+      }
+      const {rows: [transcript]} = await db.query<SavedChannelVideo>(`
+        SELECT ${fields} FROM channel_videos
+        WHERE dub_version IS NOT NULL AND status IN ('dubbed','dub_failed')
+          AND COALESCE(dub_transcript_status,'queued') IN ('queued','processing')
+        ORDER BY updated_at,id LIMIT 1
+      `);
+      if (transcript) await this.processTranscript(db, transcript);
     } finally {
       try {
         if (locked) await db.query('SELECT pg_advisory_unlock(74839137)');
@@ -116,9 +144,36 @@ export class ChannelVideoWorker {
         [job.id, dub ? 'dub_failed' : 'download_failed', error]);
       return;
     }
+    const transcriptStatus = dub && await hasFile(join(directory(job.id), dubTranscriptFilename(dubVersion, voice)))
+      ? 'ready' : null;
     await db.query(`UPDATE channel_videos SET status=$2,duration=$3,dub_version=$4,dub_voice=$5,
-      requested_dub_voice=NULL,updated_at=now() WHERE id=$1`,
-      [job.id, dub ? 'dubbed' : 'ready', duration, dub ? dubVersion : null, dub ? voice : null]);
+      dub_transcript_status=$6,dub_transcript_error=NULL,requested_dub_voice=NULL,updated_at=now() WHERE id=$1`,
+      [job.id, dub ? 'dubbed' : 'ready', duration, dub ? dubVersion : null, dub ? voice : null, transcriptStatus]);
+  }
+
+  private async processTranscript(db: PoolClient, job: SavedChannelVideo) {
+    const folder = directory(job.id), version = job.dubVersion!, voice = job.dubVoice ?? defaultDubVoice;
+    const file = join(folder, dubTranscriptFilename(version, voice));
+    await db.query("UPDATE channel_videos SET dub_transcript_status='processing',dub_transcript_error=NULL WHERE id=$1", [job.id]);
+    try {
+      if (!await hasFile(file)) {
+        const input = join(folder, dubFilename(version, voice));
+        if (!await hasFile(input)) throw new AppError('O MP4 dublado não está disponível.');
+        const cues = await this.operations.transcribeDub(input);
+        const transcript: DubTranscript = {language: 'pt-BR', sourceUrl: job.url, title: job.title, dubVersion: version, dubVoice: voice, cues};
+        // Publish the complete file before advancing the queue state.
+        const part = file + '.part';
+        try {
+          await writeFile(part, JSON.stringify(transcript));
+          await rename(part, file);
+        } finally { await rm(part, {force: true}); }
+      }
+    } catch (cause) {
+      const error = cause instanceof AppError ? cause.message : 'Não foi possível transcrever a dublagem. Tente novamente.';
+      await db.query("UPDATE channel_videos SET dub_transcript_status='failed',dub_transcript_error=$2 WHERE id=$1", [job.id, error]);
+      return;
+    }
+    await db.query("UPDATE channel_videos SET dub_transcript_status='ready',dub_transcript_error=NULL WHERE id=$1", [job.id]);
   }
 }
 
@@ -213,6 +268,29 @@ channelVideoRoutes.post(apiPath + '/:id/source', async (req, res) => {
   } finally { db.release(); }
 });
 
+channelVideoRoutes.post(apiPath + '/:id/transcript/retry', async (req, res) => {
+  const id = idSchema.parse(req.params.id);
+  const {rows: [video]} = await pool.query<SavedChannelVideo>(`
+    UPDATE channel_videos SET dub_transcript_status='queued',dub_transcript_error=NULL
+    WHERE id=$1 AND dub_version IS NOT NULL AND status IN ('dubbed','dub_failed') AND dub_transcript_status='failed'
+    RETURNING ${fields}
+  `, [id]);
+  if (!video) throw new AppError('Somente transcrições interrompidas podem ser retomadas.', 409);
+  res.status(202).json(video);
+});
+
+channelVideoRoutes.get(apiPath + '/:id/transcript', async (req, res, next) => {
+  const id = idSchema.parse(req.params.id);
+  const {rows: [video]} = await pool.query<SavedChannelVideo>(`SELECT ${fields} FROM channel_videos WHERE id=$1`, [id]);
+  if (!video) throw missing();
+  const {version, voice} = requestedDub(video, req.query);
+  const filename = dubTranscriptFilename(version, voice);
+  const path = join(directory(id), filename);
+  if (!await hasFile(path)) throw new AppError('A transcrição desta dublagem ainda não está disponível.', 404);
+  if (req.query.download === '1') res.attachment('tiktok-' + id + '-' + filename);
+  res.sendFile(path, {cacheControl: false}, error => { if (error) next(error); });
+});
+
 channelVideoRoutes.get(apiPath + '/:id/media/:variant', async (req, res, next) => {
   const id = idSchema.parse(req.params.id);
   const variant = z.enum(['original', 'pt-br']).parse(req.params.variant);
@@ -221,10 +299,8 @@ channelVideoRoutes.get(apiPath + '/:id/media/:variant', async (req, res, next) =
   if (!video?.duration) throw missing();
   let filename = 'source.mp4';
   if (dubbed) {
-    if (video.dubVersion === null) throw missing();
-    const selection = dubMediaQuery.parse(req.query);
-    const voice = selection.voice ?? (selection.v === undefined ? video.dubVoice : null) ?? defaultDubVoice;
-    filename = dubFilename(selection.v ?? video.dubVersion, voice);
+    const {version, voice} = requestedDub(video, req.query);
+    filename = dubFilename(version, voice);
   }
   const path = join(directory(id), filename);
   if (!await hasFile(path)) throw new AppError('O arquivo MP4 não está disponível.', 404);

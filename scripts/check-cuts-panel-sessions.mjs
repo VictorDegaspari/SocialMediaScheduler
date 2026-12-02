@@ -17,6 +17,7 @@ page.on('pageerror',error=>errors.push(error.message));
 await page.route('**/api/**',async route=>{
   const req=route.request(),path=new URL(req.url()).pathname;
   if(path==='/api/state')return route.fulfill({json:fixture});
+  if(path==='/api/cuts/watermark'&&req.method()==='GET')return route.fulfill({json:{enabled:false,opacity:.65}});
   if(path.endsWith('/transcript'))return route.fulfill({json:{captions:clips[0].captions,duration:180}});
   if(path.endsWith('/source')||path.endsWith('/media'))return route.fulfill({status:404,body:''});
   assert.equal(req.headers()['x-watcher-request'],'1');

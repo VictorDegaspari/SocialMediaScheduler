@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {onBeforeUnmount, onMounted, reactive, ref} from 'vue';
 import type {TikTokTrend, TikTokTrendQuery} from '../../src/channel-video-source.js';
-import type {SavedChannelVideo} from '../../src/channel-videos.js';
+import type {DubTranscript, SavedChannelVideo} from '../../src/channel-videos.js';
 import type {DubVoice} from '../../src/channel-dubbing.js';
 import type {PageMetadata} from '../../src/pagination.js';
 import WorkspaceProgress from './WorkspaceProgress.vue';
@@ -37,6 +37,7 @@ const pendingLabels = {
   retry: 'Solicitando novo download…',
   dub: 'Enfileirando dublagem…',
   source: 'Importando e verificando o MP4…',
+  'transcript/retry': 'Enfileirando transcrição…',
 };
 const formatViews = new Intl.NumberFormat('pt-BR');
 const market = ref<TikTokTrendQuery['market']>('US');
@@ -54,15 +55,20 @@ const cursors = ref<string[]>([]);
 const changing = reactive(new Map<string, string>());
 const voiceSelections = reactive(new Map<string, DubVoice>());
 const previewId = ref<string>();
+const transcript = ref<{path: string; data?: DubTranscript; error?: string}>();
 let active = true;
 let timer: ReturnType<typeof setInterval>;
 let listRequest = 0;
 let listPending = false;
+let transcriptRequest = 0;
 
 const message = (cause: unknown) => cause instanceof Error ? cause.message : 'Não foi possível concluir a operação.';
 const mediaUrl = (id: string, variant: 'original' | 'pt-br') => '/api' + path + '/' + id + '/media/' + variant;
-const dubbedUrl = (video: SavedChannelVideo) => mediaUrl(video.id, 'pt-br') + '?v=' + video.dubVersion +
+const dubSelection = (video: SavedChannelVideo) => '?v=' + video.dubVersion +
   (video.dubVoice ? '&voice=' + video.dubVoice : '');
+const dubbedUrl = (video: SavedChannelVideo) => mediaUrl(video.id, 'pt-br') + dubSelection(video);
+const transcriptPath = (video: SavedChannelVideo) => path + '/' + video.id + '/transcript' + dubSelection(video);
+const timestamp = (seconds: number) => Math.floor(seconds / 60) + ':' + String(Math.floor(seconds % 60)).padStart(2, '0');
 const selectedDubVoice = (video: SavedChannelVideo) =>
   voiceSelections.get(video.id) ?? video.requestedDubVoice ?? video.dubVoice ?? library.value?.defaultDubVoice;
 const isUpdating = (status: SavedChannelVideo['status']) =>
@@ -114,7 +120,8 @@ onMounted(() => {
   void loadLibrary();
   timer = setInterval(() => {
     if (!document.hidden && !listPending && !saving.value && !changing.size &&
-      library.value?.items.some(video => isUpdating(video.status))) void loadLibrary(cursors.value, true);
+      library.value?.items.some(video => isUpdating(video.status) || video.transcriptStatus === 'queued' ||
+        video.transcriptStatus === 'processing')) void loadLibrary(cursors.value, true);
   }, 2500);
 });
 onBeforeUnmount(() => { active = false; clearInterval(timer); });
@@ -135,7 +142,7 @@ async function addVideo(link: string, title?: string) {
   } finally { saving.value = undefined; }
 }
 
-async function updateVideo(video: SavedChannelVideo, action: 'retry' | 'dub' | 'source', file?: File) {
+async function updateVideo(video: SavedChannelVideo, action: keyof typeof pendingLabels, file?: File) {
   if (changing.has(video.id)) return;
   changing.set(video.id, pendingLabels[action]);
   try {
@@ -171,6 +178,21 @@ function importOriginal(video: SavedChannelVideo, event: Event) {
 
 function togglePreview(id: string) {
   previewId.value = previewId.value === id ? undefined : id;
+}
+
+async function toggleTranscript(video: SavedChannelVideo) {
+  const endpoint = transcriptPath(video), request = ++transcriptRequest;
+  if (transcript.value?.path === endpoint) {
+    transcript.value = undefined;
+    return;
+  }
+  transcript.value = {path: endpoint};
+  try {
+    const data = await props.api<DubTranscript>(endpoint);
+    if (active && request === transcriptRequest) transcript.value = {path: endpoint, data};
+  } catch (cause) {
+    if (active && request === transcriptRequest) transcript.value = {path: endpoint, error: message(cause)};
+  }
 }
 </script>
 
@@ -239,6 +261,9 @@ function togglePreview(id: string) {
               }">{{ statuses[video.status] }}</span>
             </div>
             <small v-if="video.dubVoice" class="channel-tiktok-detail">Voz disponível · {{ library.dubVoices.find(voice => voice.id === video.dubVoice)?.label }}</small>
+            <small v-if="video.transcriptStatus === 'queued'" class="channel-tiktok-detail" role="status">Transcrição na fila</small>
+            <small v-if="video.transcriptStatus === 'processing'" class="channel-tiktok-detail" role="status">Gerando transcrição…</small>
+            <small v-if="video.transcriptError" class="channel-tiktok-detail">{{ video.transcriptError }}</small>
             <p v-if="video.error" class="channel-tiktok-detail">{{ video.error }}</p>
             <small v-if="video.duration && video.duration > library.maxDubSeconds" class="channel-tiktok-detail">A dublagem aceita até 5 minutos.</small>
           </div>
@@ -255,6 +280,11 @@ function togglePreview(id: string) {
               {{ previewId === video.id ? 'Fechar prévia' : 'Ouvir dublagem' }}
             </button>
             <a v-if="video.dubVersion !== null" class="button primary" :href="dubbedUrl(video) + '&download=1'">Baixar dublado</a>
+            <button v-if="video.transcriptStatus === 'ready'" class="button" type="button" @click="toggleTranscript(video)">
+              {{ transcript?.path === transcriptPath(video) ? 'Fechar transcrição' : 'Ver transcrição' }}
+            </button>
+            <button v-if="video.transcriptStatus === 'failed' && !isUpdating(video.status)" class="button" type="button"
+              :disabled="changing.has(video.id)" @click="updateVideo(video, 'transcript/retry')">Repetir transcrição</button>
             <div v-if="video.duration <= library.maxDubSeconds" class="form-field channel-dub-voice">
               <label :for="'dub-voice-' + video.id">Voz da dublagem</label>
               <select :id="'dub-voice-' + video.id" :value="selectedDubVoice(video)"
@@ -271,6 +301,19 @@ function togglePreview(id: string) {
           <div v-if="view === 'library' && previewId === video.id" class="channel-tiktok-preview">
             <video :src="dubbedUrl(video)" controls preload="metadata" aria-label="Prévia do vídeo dublado"></video>
           </div>
+          <section v-if="view === 'library' && transcript && transcript.path === transcriptPath(video)"
+            class="channel-tiktok-preview" aria-label="Transcrição da dublagem">
+            <p v-if="transcript.error" class="error-banner" role="alert">{{ transcript.error }}</p>
+            <template v-else-if="transcript.data">
+              <a class="button" :href="'/api' + transcript.path + '&download=1'">Baixar transcrição JSON</a>
+              <ol class="channel-transcript-cues">
+                <li v-for="(cue, index) in transcript.data.cues" :key="index">
+                  <time>{{ timestamp(cue.start) }}</time> {{ cue.text }}
+                </li>
+              </ol>
+            </template>
+            <WorkspaceProgress v-else message="Carregando transcrição…" />
+          </section>
         </li>
       </ul>
       <nav v-if="cursors.length || library?.pagination.hasMore" class="channel-tiktok-actions" aria-label="Páginas dos vídeos salvos">

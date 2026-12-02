@@ -182,17 +182,21 @@ export async function downloadCutSource(url:string,dir:string,requestedRange?:Cu
 }
 
 export async function transcribeCutSource(dir:string,language:string):Promise<Cue[]> {
-  return (await readCutSpeech(dir,language,false)).cues;
+  return (await readCutSpeech(join(dir,'source.mp4'),language,false)).cues;
 }
 
 export function detectCutSpeech(dir:string) {
-  return readCutSpeech(dir,'auto',true);
+  return readCutSpeech(join(dir,'source.mp4'),'auto',true);
 }
 
-async function readCutSpeech(dir:string,language:string,withLanguage:boolean):Promise<{language:string;cues:Cue[]}> {
+export async function transcribeDubbedSpeech(file:string):Promise<Cue[]> {
+  return (await readCutSpeech(file,'pt',true)).cues;
+}
+
+async function readCutSpeech(file:string,language:string,withLanguage:boolean):Promise<{language:string;cues:Cue[]}> {
   if(!/^(auto|[a-z]{2,3})$/.test(language))throw new AppError('Idioma de transcrição inválido.');
   try {
-    const output=await command(python(),[transcriptionScript,'--input',join(dir,'source.mp4'),'--language',language,'--cache-dir',join(dataDir,'speech-models'),
+    const output=await command(python(),[transcriptionScript,'--input',file,'--language',language,'--cache-dir',join(dataDir,'speech-models'),
       ...(withLanguage?['--with-language']:[])],{timeout:4*60*60_000,maxOutput:8*1024*1024});
     const parsed=JSON.parse(output);
     const cues:unknown=withLanguage?parsed?.cues:parsed;

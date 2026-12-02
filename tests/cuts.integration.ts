@@ -6,6 +6,7 @@ import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import express from 'express';
+import {createCanvas} from '@napi-rs/canvas';
 import type {CutSourceRange} from '../src/cuts-source-limits.js';
 import type {CutSourceQuality,RenderCutOptions} from '../src/cuts-media.js';
 
@@ -101,6 +102,40 @@ test('importar MP4 abre um corte editável e duas importações simultâneas reu
   assert.equal((await upload(bytes)).status,200);assert.deepEqual(await readFile(join(cutDirectory(first.id),'source.mp4')),bytes);
   assert.equal((await call('/jobs/'+first.id+'/analyze',{})).status,409);
   assert.equal((await pool.query('SELECT id FROM deliveries')).rowCount,0);
+});
+
+test('marca-d’água padrão entra nos cortes novos e fica disponível após desativar o padrão',async()=>{
+  const image=await createCanvas(16,8).encode('png');
+  const setWatermark=(body:Buffer)=>originalFetch(base+'/api/cuts/watermark',{method:'PUT',headers:{'Content-Type':'image/png'},body});
+  assert.deepEqual(await (await call('/watermark')).json(),{enabled:false,opacity:.65});
+  assert.equal((await call('/watermark/image')).status,404);
+  const savedWatermark=await setWatermark(image);
+  assert.equal(savedWatermark.status,200);
+  assert.deepEqual(await savedWatermark.json(),{enabled:true,opacity:.65});
+  assert.equal((await setWatermark(Buffer.from('inválida'))).status,400);
+  const preview=await call('/watermark/image');
+  assert.equal(preview.headers.get('content-type'),'image/png');
+  assert.deepEqual(Buffer.from(await preview.arrayBuffer()),image);
+
+  const source=await readFile(fixture);
+  const imported=await originalFetch(base+'/api/cuts/import?title=Marcado',{method:'POST',headers:{'Content-Type':'video/mp4'},body:source});
+  assert.equal(imported.status,201);
+  const {id,clipId}=await imported.json();
+  assert.equal((await call('/'+clipId+'/media')).status,404);
+  await service.tick();
+  const [layer]=renderInputs[0].overlays;
+  assert.equal(layer.watermark,true);
+  assert.deepEqual(await readFile(join(cutDirectory(id),'source.mp4')),source);
+
+  await create(2);
+  await service.tick();
+  assert.equal(renderInputs.length,3);
+  assert.ok(renderInputs.slice(1).every(input=>input.overlays[0]?.watermark));
+  assert.equal((await originalFetch(base+'/api/cuts/watermark',{method:'DELETE'})).status,200);
+  assert.deepEqual(await (await call('/watermark')).json(),{enabled:false,opacity:.65});
+  assert.equal((await call('/watermark/image')).status,404);
+  const saved=await call('/jobs/'+id+'/images/'+layer.imageId);
+  assert.deepEqual(Buffer.from(await saved.arrayBuffer()),image);
 });
 
 test('uma importação HEVC oferece prévia H.264 no editor e na biblioteca e mantém o arquivo final original',async()=>{

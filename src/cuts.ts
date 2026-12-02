@@ -21,7 +21,10 @@ import { sweepCutUploadFiles } from './cuts-upload-files.js';
 import { canRemovePreparedMedia,retainedDeliveryQuery, type RetainedDelivery } from './media-cleanup.js';
 import { captionStyleSchema, framingOptionsSchema, timeRangeSchema, cutTimeline, timelineCaptions, type CaptionStyle, type FramingOptions, type TimeRange } from './cuts-edit.js';
 import { fetchCutHeatmap, type ReplayData } from './cuts-heatmap.js';
-import {cutOverlaysSchema,validateOverlayTimes,overlayImage,saveOverlayImage,type CutOverlay} from './cuts-overlays.js';
+import {
+  cutOverlaysSchema,validateOverlayTimes,overlayImage,saveOverlayImage,hasDefaultCutWatermark,saveDefaultCutWatermark,
+  removeDefaultCutWatermark,defaultCutOverlays,defaultCutWatermarkImage,defaultCutWatermarkOpacity,type CutOverlay,
+} from './cuts-overlays.js';
 import { cursorFields, keysetClause, pageLimit, paginateRows, parsePagination, type PageOptions } from './pagination.js';
 
 const uuid=z.string().uuid();
@@ -346,12 +349,14 @@ export class CutsService {
         try {
           await db.query('BEGIN');
           let added=0;
+          let overlays:CutOverlay[]|undefined;
           for(const h of highlights) {
             if(clips.some(c=>Math.abs(c.start_seconds-h.start)<1&&Math.abs(c.end_seconds-h.end)<1&&c.status!=='discarded'))continue;
             const captions=clipCaptions(job.transcript,h.start,h.end);
             validateCutEdit({start:h.start,end:h.end,captions},job.duration!);
-            await db.query(`INSERT INTO cuts(id,job_id,title,start_seconds,end_seconds,reason,score,captions,output_duration)
-              VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,[randomUUID(),job.id,h.title.slice(0,100),h.start,h.end,h.reason,h.score,JSON.stringify(captions),h.end-h.start]);
+            overlays??=await defaultCutOverlays(dir);
+            await db.query(`INSERT INTO cuts(id,job_id,title,start_seconds,end_seconds,reason,score,captions,output_duration,overlays)
+              VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,[randomUUID(),job.id,h.title.slice(0,100),h.start,h.end,h.reason,h.score,JSON.stringify(captions),h.end-h.start,JSON.stringify(overlays)]);
             added++;
           }
           await db.query('UPDATE cut_jobs SET pending_analysis=NULL,replay_data=$2,analysis_message=$3 WHERE id=$1',[job.id,job.replay_data?JSON.stringify(job.replay_data):null,job.pending_analysis?(added?`${added} nova(s) sugestão(ões) preparada(s). Os cortes anteriores foram preservados.`:'Não há novas sugestões diferentes dos cortes já existentes para esta duração.'):null]);
@@ -434,7 +439,24 @@ export class CutsService {
 export const cutsService=new CutsService();
 export function createCutsRoutes(service:CutsService=cutsService) {
 const cutsRoutes=Router();
-cutsRoutes.post('/api/cuts/jobs/:id/images',raw({type:['image/png','image/jpeg','image/webp','application/octet-stream'],limit:'20mb'}),async(req,res)=>{
+const overlayUpload=raw({type:['image/png','image/jpeg','image/webp','application/octet-stream'],limit:'20mb'});
+cutsRoutes.get('/api/cuts/watermark',async(_req,res)=>{
+  res.json({enabled:await hasDefaultCutWatermark(),opacity:defaultCutWatermarkOpacity});
+});
+cutsRoutes.get('/api/cuts/watermark/image',async(_req,res)=>{
+  const {bytes,mime}=await defaultCutWatermarkImage();
+  res.type(mime).send(bytes);
+});
+cutsRoutes.put('/api/cuts/watermark',overlayUpload,async(req,res)=>{
+  if(!Buffer.isBuffer(req.body))throw new AppError('Envie uma imagem PNG, JPEG ou WebP.');
+  await saveDefaultCutWatermark(req.body);
+  res.json({enabled:true,opacity:defaultCutWatermarkOpacity});
+});
+cutsRoutes.delete('/api/cuts/watermark',async(_req,res)=>{
+  await removeDefaultCutWatermark();
+  res.json({enabled:false});
+});
+cutsRoutes.post('/api/cuts/jobs/:id/images',overlayUpload,async(req,res)=>{
   const id=uuid.parse(req.params.id);
   if(!Buffer.isBuffer(req.body))throw new AppError('Envie uma imagem PNG, JPEG ou WebP.');
   const image=await withJob(id,false,async(_db,job)=>{
@@ -549,7 +571,7 @@ cutsRoutes.get('/api/cuts/:id/media',async(req,res)=>{
   }
   const path=join(cutDirectory(clip.job_id),id+'.mp4');
   if(!await exists(path))throw new AppError('O arquivo da prévia não está disponível.',404);
-  const originalImport=clip.imported&&clip.revision===1&&!clip.edited_from_cut_id&&await exists(join(cutDirectory(clip.job_id),'source.mp4'));
+  const originalImport=clip.imported&&clip.revision===1&&!clip.edited_from_cut_id&&!clip.overlays?.length&&await exists(join(cutDirectory(clip.job_id),'source.mp4'));
   const playback=originalImport?await importedCutPreview(clip.job_id):path;
   if(!res.destroyed)res.type('video/mp4').sendFile(playback);
 });

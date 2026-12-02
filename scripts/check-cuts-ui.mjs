@@ -57,6 +57,7 @@ async function seekPhone(outputTime){
 await page.route('**/api/**',async route=>{
   const request=route.request(),url=new URL(request.url()),path=url.pathname;
   if(path==='/api/state'){polls++;stateRequests.push(url);return route.fulfill({json:statePage(url)});}
+  if(path==='/api/cuts/watermark'&&request.method()==='GET')return route.fulfill({json:{enabled:false,opacity:.65}});
   if(path==='/api/assistant/metadata/preview'){
     assert.equal(request.headers()['x-watcher-request'],'1');
     const {useAI,...input}=request.postDataJSON();

@@ -51,6 +51,7 @@ await page.route('**/api/**', async route => {
   const url = new URL(request.url());
   const path = url.pathname;
   if (path === '/api/state') return route.fulfill({json: state});
+  if (path === '/api/cuts/watermark' && request.method() === 'GET') return route.fulfill({json: {enabled: false, opacity: .65}});
   if (path === '/api/youtube-channels' && request.method() === 'GET') return route.fulfill({json: channels});
   if (path === '/api/channel-videos' && request.method() === 'GET') {
     assert.equal(url.searchParams.get('limit'), '6');
@@ -68,6 +69,12 @@ await page.route('**/api/**', async route => {
   }
   if (path === '/api/channel-videos/' + tiktokId + '/media/pt-br') {
     return route.fulfill({status: 200, contentType: 'video/mp4', body: ''});
+  }
+  if (path === '/api/channel-videos/' + tiktokId + '/transcript' && request.method() === 'GET') {
+    assert.equal(url.searchParams.get('v'), '3');
+    assert.equal(url.searchParams.get('voice'), 'pm_alex');
+    return route.fulfill({json: {language: 'pt-BR', dubVersion: 3, dubVoice: 'pm_alex',
+      cues: [{start: 1, end: 2, text: 'Olá, mundo.'}]}});
   }
   assert.equal(request.headers()['x-watcher-request'], '1');
   if (path === '/api/channel-videos/' + tiktokId + '/source') {
@@ -150,8 +157,14 @@ try {
   await page.getByText('Dublagem na fila', {exact: true}).waitFor();
   assert.equal(await voice.isDisabled(), true);
   assert.equal(savedTiktoks[0].requestedDubVoice, 'pm_alex');
-  Object.assign(savedTiktoks[0], {status: 'dubbed', dubVersion: 3, dubVoice: 'pm_alex', requestedDubVoice: null});
+  Object.assign(savedTiktoks[0], {status: 'dubbed', dubVersion: 3, dubVoice: 'pm_alex', requestedDubVoice: null, transcriptStatus: 'queued'});
   await page.getByRole('link', {name: 'Baixar dublado'}).waitFor();
+  await page.getByText('Transcrição na fila', {exact: true}).waitFor();
+  Object.assign(savedTiktoks[0], {transcriptStatus: 'ready'});
+  await page.getByRole('button', {name: 'Ver transcrição', exact: true}).click();
+  await page.getByText('Olá, mundo.', {exact: false}).waitFor();
+  assert.match(await page.getByRole('link', {name: 'Baixar transcrição JSON'}).getAttribute('href'),
+    /\/transcript\?v=3&voice=pm_alex&download=1$/);
   await page.getByRole('button', {name: 'Ouvir dublagem'}).click();
   const preview = page.locator('video[aria-label="Prévia do vídeo dublado"]');
   assert.match(await preview.getAttribute('src'), /\/media\/pt-br\?v=3&voice=pm_alex$/);
@@ -163,6 +176,7 @@ try {
   assert.equal(savedTiktoks[0].requestedDubVoice, 'pm_santa');
   Object.assign(savedTiktoks[0], {status: 'dubbed', dubVoice: 'pm_santa', requestedDubVoice: null});
   await page.waitForFunction(() => document.querySelector('.channel-tiktok-preview video')?.getAttribute('src')?.endsWith('&voice=pm_santa'));
+  assert.equal(await page.getByRole('region', {name: 'Transcrição da dublagem'}).count(), 0);
   assert.equal(await page.getByRole('button', {name: 'Refazer dublagem'}).count(), 0);
   await page.setViewportSize({width: 320, height: 844});
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);

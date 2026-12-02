@@ -40,3 +40,31 @@
   outline: 2px solid var(--green);
   outline-offset: 2px;
 }
+
+.cuts-watermark-settings {
+  margin-block-end: var(--space-20);
+}
+
+.cuts-watermark-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-12);
+  vertical-align: middle;
+}
+
+.cuts-watermark-preview {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: calc(var(--space-64) + var(--space-16));
+  height: var(--space-64);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: repeating-conic-gradient(#e9edf1 0% 25%, #fff 0% 50%) 50% / var(--space-16) var(--space-16);
+}
+
+.cuts-watermark-preview img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}

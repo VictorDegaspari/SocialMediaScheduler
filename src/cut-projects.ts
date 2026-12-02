@@ -9,6 +9,7 @@ import {pool} from './db.js';
 import {validateVideo} from './media.js';
 import {availableCutBytes} from './cuts-media.js';
 import {MAX_CUT_SOURCE_SECONDS} from './cuts-source-limits.js';
+import {defaultCutOverlays} from './cuts-overlays.js';
 
 export const cutDirectory=(id:string)=>join(dataDir,'cuts',z.string().uuid().parse(id));
 export const cutJobLock=(id:string)=>'drive-watcher:cuts:'+id;
@@ -85,13 +86,15 @@ export async function importReadyCut(req:Request,title:string){
       return {...existing,reused:true};
     }
     await requireCutProjectSlot(db);
-    // Rendering replaces the review file by rename, preserving the unedited source.
-    await link(source,join(dir,clipId+'.mp4'));
+    const overlays=await defaultCutOverlays(dir);
+    const status=overlays.length?'queued':'review';
+    const reviewFile=overlays.length?null:clipId+'.mp4';
+    if(reviewFile)await link(source,join(dir,reviewFile));
     await rename(source,join(dir,'source.mp4'));
-    await db.query("UPDATE cut_jobs SET status='review',duration=$2,transcript='[]',upload_sha256=$3,updated_at=now() WHERE id=$1",[id,duration,hash]);
-    await db.query(`INSERT INTO cuts(id,job_id,title,start_seconds,end_seconds,output_duration,max_output_seconds,reason,status,local_file,caption_style,framing_options)
-      VALUES($1,$2,$3,0,$4,$4,greatest(180,$4::double precision),'Corte pronto importado.','review',$5,$6,$7)`,
-      [clipId,id,title,duration,clipId+'.mp4',{enabled:false},{format,mode:'fit'}]);
+    await db.query("UPDATE cut_jobs SET status=$2,duration=$3,transcript='[]',upload_sha256=$4,updated_at=now() WHERE id=$1",[id,status,duration,hash]);
+    await db.query(`INSERT INTO cuts(id,job_id,title,start_seconds,end_seconds,output_duration,max_output_seconds,reason,status,local_file,caption_style,framing_options,overlays)
+      VALUES($1,$2,$3,0,$4,$4,greatest(180,$4::double precision),'Corte pronto importado.',$5,$6,$7,$8,$9)`,
+      [clipId,id,title,duration,status,reviewFile,{enabled:false},{format,mode:'fit'},JSON.stringify(overlays)]);
     await db.query('COMMIT');
     return {id,clipId,reused:false};
   }catch(error){

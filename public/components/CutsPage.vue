@@ -1,5 +1,5 @@
 <script setup>
-import {useTemplateRef, watch} from 'vue';
+import {onMounted, ref, useTemplateRef, watch} from 'vue';
 import ConnectionIcon from './ConnectionIcon.js';
 import CollectionPagination from './CollectionPagination.vue';
 import CutImportButton from './CutImportButton.vue';
@@ -11,9 +11,40 @@ const tabs = [
   {id: 'create', label: 'Criar novos cortes', href: '#cuts/new'},
 ];
 const projects = useTemplateRef('projects');
+const watermark = ref(null);
+const watermarkPreviewVersion = ref(0);
+const watermarkBusy = ref(false);
+const watermarkError = ref('');
 watch(() => props.view, view => {
   if (view === 'create') projects.value?.querySelectorAll('video').forEach(video => video.pause());
 });
+
+async function updateWatermark(method, file) {
+  if (watermarkBusy.value) return;
+  watermarkBusy.value = true;
+  watermarkError.value = '';
+  try {
+    const headers = {'X-Watcher-Request': '1'};
+    if (file) headers['Content-Type'] = file.type || 'application/octet-stream';
+    const response = await fetch('/api/cuts/watermark', {method, headers, body: file});
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || 'Não foi possível atualizar a marca-d’água.');
+    watermark.value = result;
+    if (result.enabled) watermarkPreviewVersion.value += 1;
+  } catch (error) {
+    watermarkError.value = error.message;
+  } finally {
+    watermarkBusy.value = false;
+  }
+}
+
+onMounted(() => updateWatermark('GET'));
+
+function chooseWatermark(event) {
+  const file = event.target.files[0];
+  event.target.value = '';
+  if (file) void updateWatermark('PUT', file);
+}
 
 function navigateTabs(event) {
   const tab = event.currentTarget;
@@ -54,6 +85,27 @@ function navigateTabs(event) {
         :aria-controls="'cuts-view-' + tab.id" :aria-selected="view === tab.id" :tabindex="view === tab.id ? 0 : -1"
         @keydown="navigateTabs">{{ tab.label }}</a>
     </div>
+    <details class="panel cuts-create cuts-watermark-settings" @toggle="event => { if (event.target.open) updateWatermark('GET'); }">
+      <summary>
+        <span class="cuts-watermark-summary">
+          <span>Marca-d’água padrão</span>
+          <span v-if="watermark?.enabled" class="cuts-watermark-preview">
+            <img :src="'/api/cuts/watermark/image?v=' + watermarkPreviewVersion"
+              :style="{opacity: watermark.opacity}" alt="Prévia da marca-d’água">
+          </span>
+        </span>
+      </summary>
+      <p>Aplica a imagem aos novos cortes e aos MP4 importados. Você pode ajustar ou remover a marca em Elementos.</p>
+      <p v-if="watermark" role="status">{{ watermark.enabled ? 'Marca-d’água ativada' : 'Sem marca-d’água padrão' }}</p>
+      <div class="form-actions">
+        <label for="cuts-default-watermark">Imagem da marca-d’água</label>
+        <input id="cuts-default-watermark" type="file" accept="image/png,image/jpeg,image/webp"
+          :disabled="watermarkBusy" @change="chooseWatermark">
+        <button v-if="watermark?.enabled" type="button" class="button small" :disabled="watermarkBusy"
+          @click="updateWatermark('DELETE')">Remover marca padrão</button>
+      </div>
+      <p v-if="watermarkError" role="alert">{{ watermarkError }}</p>
+    </details>
     <div v-show="view === 'create'" id="cuts-view-create" class="cuts-intro" role="tabpanel" aria-labelledby="cuts-tab-create">
       <section class="panel cuts-create">
         <div class="connection-title">

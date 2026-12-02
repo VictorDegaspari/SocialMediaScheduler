@@ -1,12 +1,12 @@
 import {randomUUID} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import {readFile,writeFile,rename,rm,stat,readdir} from 'node:fs/promises';
+import {readFile,writeFile,rename,rm,stat,readdir,mkdir,mkdtemp} from 'node:fs/promises';
 import {join} from 'node:path';
 import {createCanvas} from '@napi-rs/canvas';
 import {z} from 'zod';
 import {MAX_CUT_SOURCE_SECONDS} from './cuts-source-limits.js';
-import {AppError} from './config.js';
+import {AppError,dataDir} from './config.js';
 import {drawOverlayText,overlayBlurSize,overlayImageBox,overlayRedactionBox,overlayTextBox,overlayTextLayout} from '../public/cuts-overlays-layout.js';
 
 const placement={id:z.string().uuid(),start:z.number().finite().min(0).max(MAX_CUT_SOURCE_SECONDS).default(0),end:z.number().finite().positive().max(MAX_CUT_SOURCE_SECONDS).nullable().default(null),x:z.number().finite().min(0).max(1).default(.5),y:z.number().finite().min(0).max(1).default(.1),width:z.number().finite().min(.05).max(1).default(.8)};
@@ -23,6 +23,16 @@ export function validateOverlayTimes(overlays:CutOverlay[],duration:number){
 const imageMeta=z.object({width:z.number().int().positive(),height:z.number().int().positive(),mime:z.enum(['image/png','image/jpeg','image/webp'])});
 const execute=promisify(execFile);
 const imagePath=(dir:string,id:string)=>join(dir,'overlay-'+z.string().uuid().parse(id)+'.image');
+const watermarkDir=join(dataDir,'cut-watermark');
+const watermarkFile=join(watermarkDir,'default.image');
+const missingFile=(error:unknown)=>(error as NodeJS.ErrnoException).code==='ENOENT';
+export const defaultCutWatermarkOpacity=.65;
+function imageMime(bytes:Buffer){
+  if(bytes.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])))return 'image/png';
+  if(bytes[0]===255&&bytes[1]===216&&bytes[2]===255)return 'image/jpeg';
+  if(bytes.subarray(0,4).toString()==='RIFF'&&bytes.subarray(8,12).toString()==='WEBP')return 'image/webp';
+  return null;
+}
 export async function overlayImage(dir:string,id:string){
   try{
     const path=imagePath(dir,id),meta=imageMeta.parse(JSON.parse(await readFile(path+'.json','utf8')));
@@ -30,7 +40,7 @@ export async function overlayImage(dir:string,id:string){
   }catch{throw new AppError('Uma imagem deste projeto não está mais disponível. Adicione a imagem novamente.',404);}
 }
 export async function saveOverlayImage(dir:string,bytes:Buffer){
-  const mime=bytes.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]))?'image/png':bytes[0]===255&&bytes[1]===216&&bytes[2]===255?'image/jpeg':bytes.subarray(0,4).toString()==='RIFF'&&bytes.subarray(8,12).toString()==='WEBP'?'image/webp':null;
+  const mime=imageMime(bytes);
   if(!mime||bytes.length>20*1024*1024)throw new AppError('Escolha uma imagem PNG, JPEG ou WebP de até 20 MB.');
   if((await readdir(dir)).filter(f=>/^overlay-.*\.image$/.test(f)).length>=100)throw new AppError('Este projeto atingiu o limite de imagens adicionadas. Use uma imagem já presente ou crie outro projeto.');
   const id=randomUUID(),path=imagePath(dir,id),temporary=path+'.part';
@@ -45,6 +55,50 @@ export async function saveOverlayImage(dir:string,bytes:Buffer){
     return {id,...meta};
   }catch{await Promise.all([rm(path,{force:true}),rm(path+'.json',{force:true})]);throw new AppError('Não foi possível ler a imagem. Use um PNG, JPEG ou WebP válido de até 40 megapixels.');}
   finally{await rm(temporary,{force:true});}
+}
+
+export async function hasDefaultCutWatermark(){
+  return stat(watermarkFile).then(file=>file.isFile()).catch(error=>{
+    if(missingFile(error))return false;
+    throw error;
+  });
+}
+
+export async function saveDefaultCutWatermark(bytes:Buffer){
+  await mkdir(watermarkDir,{recursive:true});
+  const stage=await mkdtemp(join(watermarkDir,'upload-'));
+  try{
+    const image=await saveOverlayImage(stage,bytes);
+    await rename(imagePath(stage,image.id),watermarkFile);
+  }finally{
+    await rm(stage,{recursive:true,force:true});
+  }
+}
+
+export async function removeDefaultCutWatermark(){
+  await rm(watermarkFile,{force:true});
+}
+
+async function readDefaultCutWatermark(){
+  return readFile(watermarkFile).catch(error=>{
+    if(missingFile(error))return null;
+    throw error;
+  });
+}
+
+export async function defaultCutWatermarkImage(){
+  const bytes=await readDefaultCutWatermark();
+  const mime=bytes&&imageMime(bytes);
+  if(!bytes||!mime)throw new AppError('A prévia da marca-d’água não está disponível.',404);
+  return {bytes,mime};
+}
+
+export async function defaultCutOverlays(dir:string):Promise<CutOverlay[]>{
+  const bytes=await readDefaultCutWatermark();
+  if(!bytes)return [];
+  // Keep the chosen image with the project so subsequent edits can reuse it.
+  const image=await saveOverlayImage(dir,bytes);
+  return [{id:randomUUID(),type:'image',imageId:image.id,watermark:true,start:0,end:null,x:.94,y:.035,width:.22,opacity:defaultCutWatermarkOpacity}];
 }
 
 export async function cutOverlayFilters(dir:string,clipId:string,overlays:CutOverlay[],output:{width:number;height:number},duration:number,inputCount:number){

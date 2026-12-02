@@ -94,11 +94,17 @@ export async function initDb() {
     ALTER TABLE channel_videos ADD COLUMN IF NOT EXISTS dub_version smallint;
     ALTER TABLE channel_videos ADD COLUMN IF NOT EXISTS dub_voice text;
     ALTER TABLE channel_videos ADD COLUMN IF NOT EXISTS requested_dub_voice text;
+    ALTER TABLE channel_videos ADD COLUMN IF NOT EXISTS dub_transcript_status text
+      CHECK (dub_transcript_status IN ('queued','processing','ready','failed'));
+    ALTER TABLE channel_videos ADD COLUMN IF NOT EXISTS dub_transcript_error text;
     UPDATE channel_videos SET dub_version=1 WHERE status='dubbed' AND dub_version IS NULL;
     UPDATE channel_videos SET dub_voice='pf_dora' WHERE dub_version=2 AND dub_voice IS NULL;
     CREATE INDEX IF NOT EXISTS channel_videos_library ON channel_videos(created_at DESC,id DESC);
     CREATE INDEX IF NOT EXISTS channel_videos_queue ON channel_videos(updated_at,id)
       WHERE status IN ('download_queued','downloading','dub_queued','dubbing');
+    CREATE INDEX IF NOT EXISTS channel_videos_transcript_queue ON channel_videos(updated_at,id)
+      WHERE dub_version IS NOT NULL AND status IN ('dubbed','dub_failed')
+        AND COALESCE(dub_transcript_status,'queued') IN ('queued','processing');
     CREATE TABLE IF NOT EXISTS cuts (
       id uuid PRIMARY KEY,job_id uuid NOT NULL REFERENCES cut_jobs(id),
       title text NOT NULL,start_seconds double precision NOT NULL,end_seconds double precision NOT NULL,
